@@ -29,6 +29,7 @@ public sealed partial class MainForm : Form
     private bool _isUnlocked;
     private bool _waitingForCalibClick;
     private bool _suppressMapSelection;
+    private bool _updatingCalibUi;
 
     public MainForm(ConfigStore store)
     {
@@ -280,30 +281,82 @@ public sealed partial class MainForm : Form
 
     private void UpdateCalibUi()
     {
-        bool anyMapOpen = (_overlay != null && !_overlay.IsDisposed) ||
-                          (_preview != null && !_preview.IsDisposed);
-        _addPointButton.Enabled = anyMapOpen && !_waitingForCalibClick;
-        _finishCalibButton.Enabled = anyMapOpen && _calibPoints.Count >= 2;
-        _clearCalibButton.Enabled = anyMapOpen && _calibPoints.Count > 0;
-
-        _calibStatusLabel.Text = _calibPoints.Count == 0
-            ? "未添加校准点"
-            : $"已记录 {_calibPoints.Count} 个校准点（完成校准后保存）";
-
-        _pointsList.BeginUpdate();
-        _pointsList.Items.Clear();
-        for (int i = 0; i < _calibPoints.Count; i++)
+        if (_updatingCalibUi) return;
+        _updatingCalibUi = true;
+        try
         {
-            CalibrationPointRecord pt = _calibPoints[i];
-            _pointsList.Items.Add(
-                $"{i + 1}.  像素 ({pt.ImageX:F0}, {pt.ImageY:F0})   →   游戏 ({pt.GameX:F2}, {pt.GameZ:F2})");
-        }
-        _pointsList.EndUpdate();
+            bool anyMapOpen = (_overlay != null && !_overlay.IsDisposed) ||
+                              (_preview != null && !_preview.IsDisposed);
+            _addPointButton.Enabled = anyMapOpen && !_waitingForCalibClick;
+            _finishCalibButton.Enabled = anyMapOpen && _calibPoints.Count >= 2;
 
-        bool hasPoints = _calibPoints.Count > 0;
-        _pointsList.Visible = hasPoints;
-        _emptyPointsLabel.Visible = !hasPoints;
-        if (!hasPoints) _emptyPointsLabel.BringToFront();
+            int selectedIndex = _pointsList.SelectedIndex;
+            MapConfig? map = _store.FindMap(_selectedMap);
+            AffineTransform affine = map?.Affine ?? default;
+            bool hasAffine = map != null && map.HasAffine;
+
+            _pointsList.BeginUpdate();
+            _pointsList.Items.Clear();
+            for (int i = 0; i < _calibPoints.Count; i++)
+            {
+                CalibrationPointRecord pt = _calibPoints[i];
+                string right = "未拟合";
+                Color rightColor = Theme.TextDisabled;
+                if (hasAffine)
+                {
+                    var (gx, gz) = affine.ToGame(pt.ImageX, pt.ImageY);
+                    double error = Math.Sqrt((gx - pt.GameX) * (gx - pt.GameX) + (gz - pt.GameZ) * (gz - pt.GameZ));
+                    right = $"残差 {error:F3}";
+                    rightColor = error > 2.0 ? Theme.Warning : Theme.TextMuted;
+                }
+                _pointsList.Items.Add(new PointListItem
+                {
+                    Text = $"{i + 1}.  像素 ({pt.ImageX:F0}, {pt.ImageY:F0})   →   游戏 ({pt.GameX:F2}, {pt.GameZ:F2})",
+                    RightText = right,
+                    RightColor = rightColor,
+                });
+            }
+            if (selectedIndex >= 0 && selectedIndex < _pointsList.Items.Count)
+                _pointsList.SelectedIndex = selectedIndex;
+            _pointsList.EndUpdate();
+
+            _deletePointButton.Enabled = _calibPoints.Count > 0 && _pointsList.SelectedIndex >= 0;
+            _clearCalibButton.Enabled = anyMapOpen && _calibPoints.Count > 0;
+
+            _calibStatusLabel.Text = _calibPoints.Count == 0
+                ? "未添加校准点"
+                : $"已记录 {_calibPoints.Count} 个校准点（完成校准后保存）";
+
+            bool hasPoints = _calibPoints.Count > 0;
+            _pointsList.Visible = hasPoints;
+            _emptyPointsLabel.Visible = !hasPoints;
+            if (!hasPoints) _emptyPointsLabel.BringToFront();
+        }
+        finally
+        {
+            _updatingCalibUi = false;
+        }
+    }
+
+    private void DeleteSelectedCalibrationPoint()
+    {
+        int index = _pointsList.SelectedIndex;
+        if (index < 0 || index >= _calibPoints.Count) return;
+
+        CalibrationPointRecord removed = _calibPoints[index];
+        _calibPoints.RemoveAt(index);
+        PushPointsToViews();
+        UpdateCalibUi();
+        SetStatus(
+            $"已删除校准点（游戏 {removed.GameX:F2}, {removed.GameZ:F2}）；点击「完成校准」后才会保存生效",
+            Theme.TextMuted, 4000);
+    }
+
+    private void PointsList_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.KeyCode != Keys.Delete) return;
+        DeleteSelectedCalibrationPoint();
+        e.Handled = true;
     }
 
     private void AddCalibrationPoint()

@@ -51,7 +51,7 @@ public sealed class CoordinateInputForm : Form
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -145,7 +145,7 @@ public sealed class CoordinateInputForm : Form
         BackColor = Theme.Window,
         Font = Theme.BaseFont,
         Anchor = AnchorStyles.Left,
-        Margin = new Padding(0, 0, 8, 8),
+        Margin = new Padding(0, 0, 14, 8),
     };
 
     private static TextBox CreateInputBox() => new()

@@ -209,6 +209,8 @@ public sealed class DarkListBox : ListBox
     public Func<object, string>? PrimaryText { get; set; }
     public Func<object, string>? SecondaryText { get; set; }
     public Func<object, Color>? SecondaryColor { get; set; }
+    public Func<object, string>? RightText { get; set; }
+    public Func<object, Color>? RightColor { get; set; }
     public int PaddingLeft { get; set; } = 14;
 
     public DarkListBox()
@@ -239,7 +241,25 @@ public sealed class DarkListBox : ListBox
 
         if (secondary == null)
         {
-            var textRect = new Rectangle(bounds.X + PaddingLeft, bounds.Y, bounds.Width - PaddingLeft - 10, bounds.Height);
+            int rightWidth = 0;
+            string? right = RightText?.Invoke(item);
+            int rightPadding = 14;
+            if (!string.IsNullOrEmpty(right))
+            {
+                Size rightSize = TextRenderer.MeasureText(right, Font);
+                rightWidth = rightSize.Width;
+                var rightRect = new Rectangle(bounds.Right - rightPadding - rightWidth, bounds.Y, rightWidth, bounds.Height);
+                TextRenderer.DrawText(
+                    g, right, Font, rightRect,
+                    RightColor?.Invoke(item) ?? Theme.TextMuted,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.NoPrefix);
+            }
+
+            var textRect = new Rectangle(
+                bounds.X + PaddingLeft, bounds.Y,
+                Math.Max(10, bounds.Width - PaddingLeft - 10 - (rightWidth > 0 ? rightWidth + 12 : 0)),
+                bounds.Height);
             TextRenderer.DrawText(
                 g, primary, Font, textRect,
                 selected ? Color.White : ForeColor,

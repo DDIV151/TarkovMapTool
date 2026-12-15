@@ -12,6 +12,14 @@ public sealed partial class MainForm
         public override string ToString() => MapName;
     }
 
+    private sealed class PointListItem
+    {
+        public string Text { get; init; } = "";
+        public string RightText { get; init; } = "";
+        public Color RightColor { get; init; } = Theme.TextMuted;
+        public override string ToString() => Text;
+    }
+
     // ---------- 控件 ----------
     private Panel _statusBarPanel = null!;
     private Label _statusBarLabel = null!;
@@ -31,6 +39,7 @@ public sealed partial class MainForm
     private ThemedButton _zoomOutHotkeyButton = null!;
     private ThemedButton _addPointButton = null!;
     private ThemedButton _finishCalibButton = null!;
+    private ThemedButton _deletePointButton = null!;
     private ThemedButton _clearCalibButton = null!;
     private ThemedButton _startOverlayButton = null!;
     private ThemedButton _lockButton = null!;
@@ -218,7 +227,7 @@ public sealed partial class MainForm
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 5,
+            RowCount = 2,
             BackColor = Theme.Surface,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
@@ -226,32 +235,50 @@ public sealed partial class MainForm
         hotkeyLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         hotkeyLayout.Controls.Add(MakeSectionTitle("截图与热键"), 0, 0);
 
+        // 所有输入行共用一个 3 列网格，保证标签列宽度一致且随 DPI 自动适配
+        var inputGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 3,
+            RowCount = 4,
+            BackColor = Theme.Surface,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        inputGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        inputGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        inputGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (int i = 0; i < 4; i++) inputGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
         _screenshotPathBox = CreateValueTextBox();
         _browseButton = MakeButton("浏览...", 88);
         _browseButton.Click += (_, _) => BrowseScreenshotFolder();
-        hotkeyLayout.Controls.Add(MakeInputRow("截图目录", _screenshotPathBox, _browseButton), 0, 1);
+        AddInputRow(inputGrid, 0, "截图目录", _screenshotPathBox, _browseButton);
 
         _screenshotHotkeyBox = CreateValueTextBox();
         _screenshotHotkeyButton = MakeButton("设置", 88);
         _screenshotHotkeyButton.Click += (_, _) => EditHotkey(
             Config.ScreenshotHotkey,
             value => { Config.ScreenshotHotkey = value; _screenshotHotkeyBox.Text = value; });
-        hotkeyLayout.Controls.Add(MakeInputRow("截图刷新快捷键", _screenshotHotkeyBox, _screenshotHotkeyButton), 0, 2);
+        AddInputRow(inputGrid, 1, "截图刷新快捷键", _screenshotHotkeyBox, _screenshotHotkeyButton);
 
         _zoomInHotkeyBox = CreateValueTextBox();
         _zoomInHotkeyButton = MakeButton("设置", 88);
         _zoomInHotkeyButton.Click += (_, _) => EditHotkey(
             Config.ZoomInHotkey,
             value => { Config.ZoomInHotkey = value; _zoomInHotkeyBox.Text = value; });
-        hotkeyLayout.Controls.Add(MakeInputRow("放大浮窗快捷键", _zoomInHotkeyBox, _zoomInHotkeyButton), 0, 3);
+        AddInputRow(inputGrid, 2, "放大浮窗快捷键", _zoomInHotkeyBox, _zoomInHotkeyButton);
 
         _zoomOutHotkeyBox = CreateValueTextBox();
         _zoomOutHotkeyButton = MakeButton("设置", 88);
         _zoomOutHotkeyButton.Click += (_, _) => EditHotkey(
             Config.ZoomOutHotkey,
             value => { Config.ZoomOutHotkey = value; _zoomOutHotkeyBox.Text = value; });
-        hotkeyLayout.Controls.Add(MakeInputRow("缩小浮窗快捷键", _zoomOutHotkeyBox, _zoomOutHotkeyButton), 0, 4);
+        AddInputRow(inputGrid, 3, "缩小浮窗快捷键", _zoomOutHotkeyBox, _zoomOutHotkeyButton);
 
+        hotkeyLayout.Controls.Add(inputGrid, 0, 1);
         hotkeyCard.Controls.Add(hotkeyLayout);
         content.Controls.Add(hotkeyCard, 0, 1);
 
@@ -311,12 +338,16 @@ public sealed partial class MainForm
         };
         _addPointButton = MakeButton("添加校准点", 112);
         _finishCalibButton = MakeButton("完成校准", 96);
+        _deletePointButton = MakeButton("删除所选", 96);
+        _deletePointButton.Enabled = false;
         _clearCalibButton = MakeButton("清空列表", 96);
         _addPointButton.Click += (_, _) => AddCalibrationPoint();
         _finishCalibButton.Click += (_, _) => FinishCalibration();
+        _deletePointButton.Click += (_, _) => DeleteSelectedCalibrationPoint();
         _clearCalibButton.Click += (_, _) => ClearCalibrationPoints();
         calibButtons.Controls.Add(_addPointButton);
         calibButtons.Controls.Add(_finishCalibButton);
+        calibButtons.Controls.Add(_deletePointButton);
         calibButtons.Controls.Add(_clearCalibButton);
 
         var pointsHost = new Panel
@@ -331,8 +362,12 @@ public sealed partial class MainForm
             Dock = DockStyle.Fill,
             ItemHeight = Math.Max(30, (int)(Theme.BaseFont.Height * 1.95)),
             PaddingLeft = 12,
-            PrimaryText = item => item?.ToString() ?? "",
+            PrimaryText = item => ((PointListItem)item).Text,
+            RightText = item => ((PointListItem)item).RightText,
+            RightColor = item => ((PointListItem)item).RightColor,
         };
+        _pointsList.SelectedIndexChanged += (_, _) => UpdateCalibUi();
+        _pointsList.KeyDown += PointsList_KeyDown;
         _emptyPointsLabel = new Label
         {
             Dock = DockStyle.Fill,
@@ -456,24 +491,8 @@ public sealed partial class MainForm
         };
     }
 
-    private static Control MakeInputRow(string labelText, Control input, Control button)
+    private static void AddInputRow(TableLayoutPanel grid, int row, string labelText, Control input, Control button)
     {
-        var row = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 3,
-            RowCount = 1,
-            BackColor = Theme.Surface,
-            Margin = new Padding(0, 3, 0, 3),
-            Padding = Padding.Empty,
-        };
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
         var label = new Label
         {
             Text = labelText,
@@ -482,14 +501,15 @@ public sealed partial class MainForm
             ForeColor = Theme.TextMuted,
             BackColor = Theme.Surface,
             Anchor = AnchorStyles.Left,
-            Margin = new Padding(0, 0, 8, 0),
+            Margin = new Padding(0, 0, 14, 0),
         };
         input.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        button.Margin = new Padding(0);
+        input.Margin = new Padding(0, 6, 10, 6);
+        button.Anchor = AnchorStyles.Right;
+        button.Margin = new Padding(0, 3, 0, 3);
 
-        row.Controls.Add(label, 0, 0);
-        row.Controls.Add(input, 1, 0);
-        row.Controls.Add(button, 2, 0);
-        return row;
+        grid.Controls.Add(label, 0, row);
+        grid.Controls.Add(input, 1, row);
+        grid.Controls.Add(button, 2, row);
     }
 }
