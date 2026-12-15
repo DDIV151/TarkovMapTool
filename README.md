@@ -87,7 +87,7 @@
 
 ## ⚙️ 配置文件说明
 
-- 配置文件：`%APPDATA%\TarkovMapTool\config.json`（含设置、地图列表、仿射矩阵、校准点、浮窗位置）。
+- 配置文件：`%APPDATA%\TarkovMapTool\config.json`（含设置、地图列表、仿射矩阵、校准点、浮窗位置）。若该目录不可写，会自动回退到 `<exe目录>\data\config.json` 或 `%LOCALAPPDATA%\TarkovMapTool\config.json`。
 - 写入方式：先写临时文件再替换，并保留 `config.json.bak`。
 - 若 `config.json` 无法解析，会另存为 `config.corrupt-时间.json` 并尝试从 `.bak` 恢复；仍失败则以默认配置启动并提示。
 - 首次启动迁移：旧版 exe 同目录的 `mapconfig.json`（仿射矩阵）、`calibration_points.json`（校准点）和 `%LOCALAPPDATA%\TarkovMapTool\...\user.config`（设置），迁移后旧文件原样保留。

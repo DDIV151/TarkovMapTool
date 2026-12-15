@@ -50,7 +50,7 @@ public sealed class ConfigStore
 
     public ConfigStore(string? directory = null, string? legacyDirectory = null)
     {
-        string dir = directory ?? DefaultDirectory;
+        string dir = directory ?? ChooseWritableDirectory();
         _legacyDirectory = legacyDirectory ?? AppContext.BaseDirectory;
         ConfigFilePath = Path.Combine(dir, "config.json");
         Config = new AppConfig();
@@ -59,6 +59,41 @@ public sealed class ConfigStore
 
     public static string DefaultDirectory =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TarkovMapTool");
+
+    /// <summary>
+    /// 优先使用 %APPDATA%\TarkovMapTool；若该目录不可写（受限环境/安全软件拦截），
+    /// 依次回退到 &lt;exe&gt;\data 与 %LOCALAPPDATA%\TarkovMapTool。
+    /// </summary>
+    private static string ChooseWritableDirectory()
+    {
+        string appData = DefaultDirectory;
+        if (IsDirectoryWritable(appData)) return appData;
+
+        string exeData = Path.Combine(AppContext.BaseDirectory, "data");
+        if (IsDirectoryWritable(exeData)) return exeData;
+
+        string local = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TarkovMapTool");
+        if (IsDirectoryWritable(local)) return local;
+
+        return appData;
+    }
+
+    private static bool IsDirectoryWritable(string directory)
+    {
+        try
+        {
+            Directory.CreateDirectory(directory);
+            string probe = Path.Combine(directory, ".write-test-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllText(probe, "x");
+            File.Delete(probe);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public static string MapImagePath(MapConfig map) =>
         Path.Combine(AppContext.BaseDirectory, "maps", map.FileName);

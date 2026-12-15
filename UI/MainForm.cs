@@ -61,6 +61,8 @@ public sealed partial class MainForm : Form
         InitializeScreenshotWatcher();
         if (!string.IsNullOrEmpty(_store.LoadWarning))
             SetStatus(_store.LoadWarning, Theme.Warning, 8000);
+        else if (!string.IsNullOrEmpty(_store.LastSaveError))
+            SetStatus("配置无法保存：" + _store.LastSaveError, Theme.Danger, 8000);
     }
 
     protected override void OnHandleCreated(EventArgs e)
