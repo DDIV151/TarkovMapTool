@@ -1,0 +1,48 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET SDK (global.json)
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Build
+        run: dotnet build TarkovMapTool.sln -c Release --nologo
+
+      - name: Publish (framework-dependent)
+        run: dotnet publish TarkovMapTool.csproj -c Release -o publish/TarkovMapTool --nologo
+
+      - name: Package zip
+        shell: pwsh
+        run: Compress-Archive -Path "publish/TarkovMapTool/*" -DestinationPath "publish/TarkovMapTool.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TarkovMapTool
+          path: publish/TarkovMapTool.zip
+
+      - name: Create GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "TarkovMapTool-${{ github.ref_name }}.zip"
+          Copy-Item "publish/TarkovMapTool.zip" "publish/$name"
+          gh release create ${{ github.ref_name }} "publish/$name" --generate-notes
