@@ -1,6 +1,7 @@
 #nullable disable
 using System;
 using System.Drawing;
+using System.Globalization;
 using System.Windows.Forms;
 
 namespace TarkovMapTool
@@ -12,6 +13,19 @@ namespace TarkovMapTool
         public bool Confirmed { get; private set; }
 
         private TextBox txtX, txtZ;
+
+        /// <summary>预填游戏坐标（通常为最近一次截图解析出的位置）。</summary>
+        public void SetInitialValues(double x, double z)
+        {
+            txtX.Text = x.ToString("0.##", CultureInfo.InvariantCulture);
+            txtZ.Text = z.ToString("0.##", CultureInfo.InvariantCulture);
+        }
+
+        private static bool TryParseCoordinate(string text, out float value)
+        {
+            return float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
+                   float.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value);
+        }
 
         public CoordinateInputForm()
         {
@@ -89,7 +103,7 @@ namespace TarkovMapTool
             // 确定事件
             btnOK.Click += (s, e) =>
             {
-                if (float.TryParse(txtX.Text, out float x) && float.TryParse(txtZ.Text, out float z))
+                if (TryParseCoordinate(txtX.Text, out float x) && TryParseCoordinate(txtZ.Text, out float z))
                 {
                     X = x;
                     Z = z;

@@ -1,344 +1,558 @@
-#nullable disable
-using System;
-using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.IO;
-using System.Windows.Forms;
 using TarkovMapTool.Core;
 
-namespace TarkovMapTool
+namespace TarkovMapTool;
+
+/// <summary>
+/// 无边框置顶地图浮窗。
+/// 定位模式：视口始终跟随玩家并在地图上绘制朝向箭头；
+/// 校准模式：右键拖动平移、滚轮缩放、左键选点；锁定时浮窗不可拖动/缩放，右键菜单仍可操作。
+/// </summary>
+public sealed class MapOverlayForm : Form
 {
-    public class MapOverlayForm : Form
+    private const double DefaultZoom = 0.3;
+    private const double ZoomStep = 1.2;
+    private const int ResizeHandleSize = 22;
+
+    private static readonly Brush ArrowBrush = new SolidBrush(Color.FromArgb(255, 236, 200, 40));
+    private static readonly Pen ArrowPen = new Pen(Color.FromArgb(230, 0, 0, 0), 2f);
+    private static readonly Font HintFont = new Font("Microsoft YaHei UI", 9f);
+    private static readonly StringFormat CenteredFormat = new StringFormat
     {
-        private readonly ConfigStore store;
-        private string currentMap;
-        private Image mapImage = null;
-        private MapConfig config;
+        Alignment = StringAlignment.Center,
+        LineAlignment = StringAlignment.Center,
+    };
 
-        private bool hasPosition = false;
-        private float playerX, playerZ, playerYaw;
-        private float zoomScale = 0.3f;
-        private const float MIN_ZOOM = 0.1f, MAX_ZOOM = 2.0f;
+    private readonly ConfigStore _store;
+    private readonly MapImageCache _imageCache;
+    private readonly MapViewport _normalViewport = new();
+    private readonly MapViewport _calibrationViewport = new();
+    private readonly List<CalibrationPointRecord> _calibPoints = new();
 
-        private bool isLocked = true;
-        private bool dragging = false;
-        private Point dragStartPoint;
-        private bool resizing = false;
-        private Point resizeStartPoint;
-        private Size resizeStartSize;
+    private string _currentMap;
+    private MapImage? _mapImage;
+    private MapConfig? _config;
+    private string? _loadedPath;
+    private CancellationTokenSource? _loadCts;
+    private int _loadGeneration;
+    private bool _loadingImage;
 
-        // 校准模式
-        private bool calibrationMode = false;
-        private Action<Point> onCalibrationClick;
-        private float calibrationZoom = 1.0f;
-        private float calibrationOffsetX = 0, calibrationOffsetY = 0;
-        private Point? lastPanPoint = null;
-        private const float CALIB_MIN_ZOOM = 0.05f, CALIB_MAX_ZOOM = 5.0f;
+    private bool _hasPosition;
+    private double _playerX, _playerZ, _playerYaw;
 
-        public int MapImageWidth => mapImage?.Width ?? 0;
-        public int MapImageHeight => mapImage?.Height ?? 0;
+    private bool _locked = true;
+    private bool _draggingWindow;
+    private bool _resizingWindow;
+    private Point _dragStartScreen;
+    private Point _windowStartLocation;
+    private Point _resizeStartScreen;
+    private Size _resizeStartSize;
 
-        public MapOverlayForm(ConfigStore store, string map)
+    private bool _calibrationMode;
+    private Action<PointF>? _onCalibrationClick;
+    private Point? _panLast;
+
+    public string CurrentMap => _currentMap;
+    public bool IsLocked => _locked;
+
+    /// <summary>锁定状态变化（true = 已锁定）。可能来自右键菜单。</summary>
+    public event Action<bool>? LockChanged;
+
+    /// <summary>校准模式被 Esc 取消。</summary>
+    public event Action? CalibrationCancelled;
+
+    public MapOverlayForm(ConfigStore store, MapImageCache imageCache, string map)
+    {
+        _store = store;
+        _imageCache = imageCache;
+        _currentMap = map;
+        _normalViewport.SetZoom(DefaultZoom);
+
+        FormBorderStyle = FormBorderStyle.None;
+        TopMost = true;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        BackColor = Color.FromArgb(16, 18, 22);
+        MinimumSize = new Size(120, 120);
+        KeyPreview = true;
+
+        SetStyle(ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.AllPaintingInWmPaint |
+                 ControlStyles.UserPaint |
+                 ControlStyles.ResizeRedraw, true);
+
+        Paint += OnPaint;
+        Load += (_, _) => RefreshConfig();
+        MouseDown += OnMouseDown;
+        MouseMove += OnMouseMove;
+        MouseUp += OnMouseUp;
+        MouseClick += OnMouseClick;
+        MouseWheel += OnMouseWheel;
+        KeyDown += OnKeyDown;
+
+        _store.ConfigChanged += OnStoreConfigChanged;
+    }
+
+    // ---------- 公共接口 ----------
+
+    public void SetMap(string mapName)
+    {
+        if (_currentMap == mapName) return;
+        _currentMap = mapName;
+        _config = _store.FindMap(mapName);
+        _ = LoadImageAsync(_config == null ? null : ConfigStore.MapImagePath(_config));
+    }
+
+    public void SetCalibrationPoints(IReadOnlyList<CalibrationPointRecord>? points)
+    {
+        _calibPoints.Clear();
+        if (points != null)
         {
-            this.store = store;
-            currentMap = map;
-            this.FormBorderStyle = FormBorderStyle.None;
-            this.TopMost = true;
-            this.ShowInTaskbar = false;
-            this.StartPosition = FormStartPosition.Manual;
-            this.BackColor = Color.Black;
-            this.DoubleBuffered = true;
-            this.MinimumSize = new Size(100, 100);
+            foreach (CalibrationPointRecord p in points) _calibPoints.Add(p);
+        }
+        Invalidate();
+    }
 
-            this.Paint += MapOverlayForm_Paint;
-            this.Load += MapOverlayForm_Load;
-            this.MouseDown += MapOverlayForm_MouseDown;
-            this.MouseMove += MapOverlayForm_MouseMove;
-            this.MouseUp += MapOverlayForm_MouseUp;
-            this.MouseClick += MapOverlayForm_MouseClick;
-            this.MouseWheel += MapOverlayForm_MouseWheel;
+    public void UpdatePosition(double x, double z, double yaw)
+    {
+        double normalizedYaw = yaw + Math.PI;
+        if (normalizedYaw > Math.PI) normalizedYaw -= 2 * Math.PI;
+        else if (normalizedYaw < -Math.PI) normalizedYaw += 2 * Math.PI;
 
-            store.ConfigChanged += OnStoreConfigChanged;
+        if (_hasPosition &&
+            Math.Abs(x - _playerX) < 1e-6 &&
+            Math.Abs(z - _playerZ) < 1e-6 &&
+            Math.Abs(normalizedYaw - _playerYaw) < 1e-6)
+        {
+            return;
         }
 
-        private void OnStoreConfigChanged()
+        _playerX = x;
+        _playerZ = z;
+        _playerYaw = normalizedYaw;
+        _hasPosition = true;
+        Invalidate();
+    }
+
+    public void SetLocked(bool locked)
+    {
+        if (_locked == locked) return;
+        _locked = locked;
+        if (!_calibrationMode) Cursor = locked ? Cursors.Default : Cursors.SizeAll;
+        Invalidate();
+        LockChanged?.Invoke(locked);
+    }
+
+    public void ZoomIn() => ZoomBy(ZoomStep);
+    public void ZoomOut() => ZoomBy(1 / ZoomStep);
+
+    public void ResetZoom()
+    {
+        if (_calibrationMode && _mapImage != null)
+            _calibrationViewport.Fit(ClientSize.Width, ClientSize.Height, _mapImage.Width, _mapImage.Height, 8);
+        else
+            _normalViewport.SetZoom(DefaultZoom);
+        Invalidate();
+    }
+
+    public void EnterCalibrationMode(Action<PointF> onClick)
+    {
+        _calibrationMode = true;
+        _onCalibrationClick = onClick;
+        _panLast = null;
+        if (_mapImage != null && ClientSize.Width > 0 && ClientSize.Height > 0)
+            _calibrationViewport.Fit(ClientSize.Width, ClientSize.Height, _mapImage.Width, _mapImage.Height, 8);
+        Cursor = Cursors.Cross;
+        Invalidate();
+    }
+
+    public void ExitCalibrationMode()
+    {
+        _calibrationMode = false;
+        _onCalibrationClick = null;
+        _panLast = null;
+        Cursor = _locked ? Cursors.Default : Cursors.SizeAll;
+        Invalidate();
+    }
+
+    // ---------- 配置与图片加载 ----------
+
+    private void OnStoreConfigChanged()
+    {
+        if (IsDisposed) return;
+        if (IsHandleCreated && InvokeRequired)
         {
-            if (IsDisposed) return;
-            if (InvokeRequired) BeginInvoke(new Action(() => { if (!IsDisposed) ReloadConfig(); }));
-            else ReloadConfig();
+            try { BeginInvoke(new Action(() => { if (!IsDisposed) RefreshConfig(); })); }
+            catch (InvalidOperationException) { }
         }
-
-        private void ReloadConfig() => LoadMap(currentMap);
-        private void MapOverlayForm_Load(object sender, EventArgs e) => LoadMap(currentMap);
-
-        public void SetMap(string mapName)
+        else if (IsHandleCreated)
         {
-            if (currentMap == mapName) return;
-            currentMap = mapName;
-            LoadMap(mapName);
+            RefreshConfig();
+        }
+    }
+
+    private void RefreshConfig()
+    {
+        if (IsDisposed) return;
+        _config = _store.FindMap(_currentMap);
+        string? newPath = _config == null ? null : ConfigStore.MapImagePath(_config);
+        if (!string.Equals(newPath, _loadedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            _ = LoadImageAsync(newPath);
+        }
+        else
+        {
             Invalidate();
         }
+    }
 
-        public void UpdatePosition(float x, float z, float yaw)
+    private async Task LoadImageAsync(string? path)
+    {
+        int generation = ++_loadGeneration;
+        _loadCts?.Cancel();
+        _loadCts?.Dispose();
+        _loadCts = null;
+        DetachImage();
+        _loadedPath = path;
+        _loadingImage = !string.IsNullOrEmpty(path);
+        Invalidate();
+
+        if (string.IsNullOrEmpty(path)) return;
+
+        var cts = new CancellationTokenSource();
+        _loadCts = cts;
+        try
         {
-            playerX = x;
-            playerZ = z;
-            playerYaw = yaw + (float)Math.PI;
-            if (playerYaw > Math.PI) playerYaw -= 2 * (float)Math.PI;
-            else if (playerYaw < -Math.PI) playerYaw += 2 * (float)Math.PI;
-            hasPosition = true;
+            MapImage? image = await _imageCache.GetAsync(path, cts.Token);
+            if (IsDisposed || generation != _loadGeneration || cts.IsCancellationRequested) return;
+            _mapImage = image;
+            _loadingImage = false;
             Invalidate();
         }
-
-        public void ZoomIn()
+        catch (OperationCanceledException)
         {
-            if (calibrationMode) CalibZoom(1.2f, this.ClientSize.Width / 2f, this.ClientSize.Height / 2f);
-            else { zoomScale = Math.Min(MAX_ZOOM, zoomScale * 1.2f); Invalidate(); }
         }
-        public void ZoomOut()
+        catch
         {
-            if (calibrationMode) CalibZoom(1 / 1.2f, this.ClientSize.Width / 2f, this.ClientSize.Height / 2f);
-            else { zoomScale = Math.Max(MIN_ZOOM, zoomScale / 1.2f); Invalidate(); }
-        }
-
-        public void SetLocked(bool locked) => isLocked = locked;
-
-        public void EnterCalibrationMode(Action<Point> onClickCallback)
-        {
-            calibrationMode = true;
-            onCalibrationClick = onClickCallback;
-            FitCalibrationView();
-            this.Cursor = Cursors.Cross;
-            Invalidate();
-        }
-        public void ExitCalibrationMode()
-        {
-            calibrationMode = false;
-            onCalibrationClick = null;
-            this.Cursor = Cursors.Default;
-            Invalidate();
-        }
-
-        private void LoadMap(string mapName)
-        {
-            if (mapImage != null) { mapImage.Dispose(); mapImage = null; }
-            config = store.FindMap(mapName);
-            if (config == null) return;
-
-            string imgPath = ConfigStore.MapImagePath(config);
-            if (File.Exists(imgPath))
+            if (generation == _loadGeneration)
             {
-                try { mapImage = Image.FromFile(imgPath); }
-                catch { mapImage = null; }
-            }
-            hasPosition = false;
-        }
-
-        // ---------- 鼠标事件 ----------
-        private void MapOverlayForm_MouseDown(object sender, MouseEventArgs e)
-        {
-            if (calibrationMode)
-            {
-                if (e.Button == MouseButtons.Right) { lastPanPoint = e.Location; this.Cursor = Cursors.Hand; }
-                return;
-            }
-            if (isLocked) return;
-            if (e.X >= this.ClientSize.Width - 20 && e.Y >= this.ClientSize.Height - 20)
-            {
-                resizing = true;
-                resizeStartPoint = Cursor.Position;
-                resizeStartSize = this.Size;
-            }
-            else { dragging = true; dragStartPoint = new Point(e.X, e.Y); }
-        }
-        private void MapOverlayForm_MouseMove(object sender, MouseEventArgs e)
-        {
-            if (calibrationMode)
-            {
-                if (lastPanPoint.HasValue)
-                {
-                    float panDx = e.X - lastPanPoint.Value.X;
-                    float panDy = e.Y - lastPanPoint.Value.Y;
-                    calibrationOffsetX += panDx; calibrationOffsetY += panDy;
-                    lastPanPoint = e.Location;
-                    Invalidate();
-                }
-                else this.Cursor = Cursors.Cross;
-                return;
-            }
-            if (isLocked) return;
-            if (dragging) { this.Left += e.X - dragStartPoint.X; this.Top += e.Y - dragStartPoint.Y; }
-            else if (resizing)
-            {
-                Point delta = new Point(Cursor.Position.X - resizeStartPoint.X, Cursor.Position.Y - resizeStartPoint.Y);
-                this.Width = Math.Max(100, resizeStartSize.Width + delta.X);
-                this.Height = Math.Max(100, resizeStartSize.Height + delta.Y);
-            }
-            else this.Cursor = (e.X >= this.ClientSize.Width - 20 && e.Y >= this.ClientSize.Height - 20) ? Cursors.SizeNWSE : Cursors.SizeAll;
-        }
-        private void MapOverlayForm_MouseUp(object sender, MouseEventArgs e)
-        {
-            if (calibrationMode) { lastPanPoint = null; this.Cursor = Cursors.Cross; return; }
-            dragging = false; resizing = false;
-        }
-        private void MapOverlayForm_MouseClick(object sender, MouseEventArgs e)
-        {
-            if (!calibrationMode || mapImage == null) return;
-            if (e.Button != MouseButtons.Left) return;
-            Point imgPt = WindowToImage(e.Location);
-            onCalibrationClick?.Invoke(imgPt);
-        }
-        private void MapOverlayForm_MouseWheel(object sender, MouseEventArgs e)
-        {
-            if (!calibrationMode) return;
-            float factor = e.Delta > 0 ? 1.1f : 1 / 1.1f;
-            CalibZoom(factor, e.X, e.Y);
-        }
-
-        private void CalibZoom(float factor, float centerX, float centerY)
-        {
-            float oldZoom = calibrationZoom;
-            float newZoom = Math.Max(CALIB_MIN_ZOOM, Math.Min(CALIB_MAX_ZOOM, oldZoom * factor));
-            if (newZoom == oldZoom) return;
-            float imgX = (centerX - calibrationOffsetX) / oldZoom;
-            float imgY = (centerY - calibrationOffsetY) / oldZoom;
-            calibrationOffsetX = centerX - imgX * newZoom;
-            calibrationOffsetY = centerY - imgY * newZoom;
-            calibrationZoom = newZoom;
-            Invalidate();
-        }
-        private void FitCalibrationView()
-        {
-            if (mapImage == null) return;
-            float scaleX = (float)this.ClientSize.Width / mapImage.Width;
-            float scaleY = (float)this.ClientSize.Height / mapImage.Height;
-            calibrationZoom = Math.Min(scaleX, scaleY);
-            float imgW = mapImage.Width * calibrationZoom;
-            float imgH = mapImage.Height * calibrationZoom;
-            calibrationOffsetX = (this.ClientSize.Width - imgW) / 2f;
-            calibrationOffsetY = (this.ClientSize.Height - imgH) / 2f;
-        }
-        private Point WindowToImage(Point windowPt)
-        {
-            float imgX = (windowPt.X - calibrationOffsetX) / calibrationZoom;
-            float imgY = (windowPt.Y - calibrationOffsetY) / calibrationZoom;
-            return new Point((int)Math.Round(imgX), (int)Math.Round(imgY));
-        }
-
-        // ---------- 绘制 ----------
-        private void MapOverlayForm_Paint(object sender, PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            if (mapImage == null)
-            {
-                g.Clear(Color.Black);
-                g.DrawString($"地图图片未找到：{currentMap}", SystemFonts.DefaultFont, Brushes.White, 10, 10);
-                return;
-            }
-
-            if (calibrationMode)
-            {
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                int drawW = (int)(mapImage.Width * calibrationZoom);
-                int drawH = (int)(mapImage.Height * calibrationZoom);
-                Rectangle destRect = new Rectangle((int)calibrationOffsetX, (int)calibrationOffsetY, drawW, drawH);
-                g.DrawImage(mapImage, destRect);
-                g.DrawString("右键拖动平移，滚轮缩放，左键点击标记", SystemFonts.DefaultFont, Brushes.Yellow, 5, 5);
-                return;
-            }
-
-            if (!hasPosition || config == null || !config.HasAffine)
-            {
-                float scale = Math.Min((float)this.ClientSize.Width / mapImage.Width,
-                                       (float)this.ClientSize.Height / mapImage.Height);
-                int w = (int)(mapImage.Width * scale);
-                int h = (int)(mapImage.Height * scale);
-                int x = (this.ClientSize.Width - w) / 2;
-                int y = (this.ClientSize.Height - h) / 2;
-                g.DrawImage(mapImage, x, y, w, h);
-                g.DrawString($"{currentMap} (等待定位...)", SystemFonts.DefaultFont, Brushes.White, 5, 5);
-                return;
-            }
-
-            // 使用仿射矩阵反求像素坐标
-            double affA = config.AffineA, affB = config.AffineB, affC = config.AffineC;
-            double affD = config.AffineD, affE = config.AffineE, affF = config.AffineF;
-            double det = affA * affE - affB * affD;
-            if (Math.Abs(det) < 1e-6) return;
-
-            double imgX = (affE * (playerX - affC) - affB * (playerZ - affF)) / det;
-            double imgY = (affA * (playerZ - affF) - affD * (playerX - affC)) / det;
-            float mapPx = (float)imgX;
-            float mapPy = (float)imgY;
-
-            float srcWidth = this.ClientSize.Width / zoomScale;
-            float srcHeight = this.ClientSize.Height / zoomScale;
-            float srcX = mapPx - srcWidth / 2f;
-            float srcY = mapPy - srcHeight / 2f;
-
-            if (srcX < 0) srcX = 0;
-            if (srcY < 0) srcY = 0;
-            if (srcX + srcWidth > mapImage.Width) srcX = mapImage.Width - srcWidth;
-            if (srcY + srcHeight > mapImage.Height) srcY = mapImage.Height - srcHeight;
-            if (srcWidth > mapImage.Width) { srcX = 0; srcWidth = mapImage.Width; }
-            if (srcHeight > mapImage.Height) { srcY = 0; srcHeight = mapImage.Height; }
-
-            RectangleF srcRect = new RectangleF(srcX, srcY, srcWidth, srcHeight);
-            g.DrawImage(mapImage, this.ClientRectangle, srcRect, GraphicsUnit.Pixel);
-
-            float screenX = (mapPx - srcX) * zoomScale;
-            float screenY = (mapPy - srcY) * zoomScale;
-
-            float baseArrowLen = 28f;        // 基础长度
-            float baseArrowWidth = 10f;      // 基础宽度
-            float arrowLen = Math.Max(14f, baseArrowLen * zoomScale);   // 最小长度
-            float arrowWidth = Math.Max(5f, baseArrowWidth * zoomScale); // 最小宽度
-
-            // 箭头尖端方向（playerYaw），注意屏幕Y轴向下
-            float tipX = screenX + arrowLen * (float)Math.Sin(playerYaw);
-            float tipY = screenY - arrowLen * (float)Math.Cos(playerYaw);
-
-            // 箭头尾部中心点（玩家位置）
-            float backX = screenX;
-            float backY = screenY;
-
-            // 垂直于朝向的两个方向，用于绘制翼端
-            float perp = playerYaw + (float)Math.PI / 2;
-            float wing1X = backX + arrowWidth * (float)Math.Sin(perp);
-            float wing1Y = backY - arrowWidth * (float)Math.Cos(perp);
-            float wing2X = backX - arrowWidth * (float)Math.Sin(perp);
-            float wing2Y = backY + arrowWidth * (float)Math.Cos(perp);
-
-            // 创建箭头路径（三角形：尖端 + 两个翼端）
-            using (GraphicsPath arrowPath = new GraphicsPath())
-            {
-                arrowPath.AddPolygon(new PointF[]
-                {
-        new PointF(tipX, tipY),
-        new PointF(wing1X, wing1Y),
-        new PointF(wing2X, wing2Y)
-                });
-
-                // 填充亮黄色
-                using (Brush fillBrush = new SolidBrush(Color.Yellow))
-                    g.FillPath(fillBrush, arrowPath);
-
-                // 黑色描边（线宽2）
-                using (Pen outlinePen = new Pen(Color.Black, 2))
-                    g.DrawPath(outlinePen, arrowPath);
+                _loadingImage = false;
+                Invalidate();
             }
         }
+    }
 
-        protected override void Dispose(bool disposing)
+    private void DetachImage()
+    {
+        _mapImage = null;
+        _loadingImage = false;
+    }
+
+    // ---------- 输入 ----------
+
+    private void ZoomBy(double factor)
+    {
+        if (_calibrationMode)
+            _calibrationViewport.ZoomAt(factor, ClientSize.Width / 2.0, ClientSize.Height / 2.0);
+        else
+            _normalViewport.ZoomAt(factor, ClientSize.Width / 2.0, ClientSize.Height / 2.0);
+        Invalidate();
+    }
+
+    private bool IsInResizeCorner(Point p) =>
+        p.X >= ClientSize.Width - ResizeHandleSize && p.Y >= ClientSize.Height - ResizeHandleSize;
+
+    private void OnMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (_calibrationMode)
         {
-            if (disposing)
+            if (e.Button == MouseButtons.Right)
             {
-                store.ConfigChanged -= OnStoreConfigChanged;
-                mapImage?.Dispose();
+                _panLast = e.Location;
+                Cursor = Cursors.Hand;
             }
-            base.Dispose(disposing);
+            return;
         }
+
+        if (_locked || e.Button != MouseButtons.Left) return;
+
+        if (IsInResizeCorner(e.Location))
+        {
+            _resizingWindow = true;
+            _resizeStartScreen = Cursor.Position;
+            _resizeStartSize = Size;
+        }
+        else
+        {
+            _draggingWindow = true;
+            _dragStartScreen = Cursor.Position;
+            _windowStartLocation = Location;
+        }
+    }
+
+    private void OnMouseMove(object? sender, MouseEventArgs e)
+    {
+        if (_calibrationMode)
+        {
+            if (_panLast.HasValue && e.Button == MouseButtons.Right)
+            {
+                float deltaX = e.X - _panLast.Value.X;
+                float deltaY = e.Y - _panLast.Value.Y;
+                _calibrationViewport.PanByScreen(deltaX, deltaY);
+                _panLast = e.Location;
+                Invalidate();
+            }
+            return;
+        }
+
+        if (_locked) return;
+
+        if (_draggingWindow)
+        {
+            Point screen = Cursor.Position;
+            Location = new Point(
+                _windowStartLocation.X + screen.X - _dragStartScreen.X,
+                _windowStartLocation.Y + screen.Y - _dragStartScreen.Y);
+            return;
+        }
+
+        if (_resizingWindow)
+        {
+            Point screen = Cursor.Position;
+            Size = new Size(
+                Math.Max(MinimumSize.Width, _resizeStartSize.Width + screen.X - _resizeStartScreen.X),
+                Math.Max(MinimumSize.Height, _resizeStartSize.Height + screen.Y - _resizeStartScreen.Y));
+            return;
+        }
+
+        Cursor = IsInResizeCorner(e.Location) ? Cursors.SizeNWSE : Cursors.SizeAll;
+    }
+
+    private void OnMouseUp(object? sender, MouseEventArgs e)
+    {
+        if (_calibrationMode)
+        {
+            if (e.Button == MouseButtons.Right)
+            {
+                _panLast = null;
+                Cursor = Cursors.Cross;
+            }
+            return;
+        }
+
+        if (e.Button == MouseButtons.Right)
+        {
+            ShowContextMenu(e.Location);
+            return;
+        }
+
+        _draggingWindow = false;
+        _resizingWindow = false;
+        Cursor = _locked ? Cursors.Default : (IsInResizeCorner(e.Location) ? Cursors.SizeNWSE : Cursors.SizeAll);
+    }
+
+    private void OnMouseClick(object? sender, MouseEventArgs e)
+    {
+        if (!_calibrationMode || e.Button != MouseButtons.Left || _mapImage == null) return;
+        var (imageX, imageY) = _calibrationViewport.ScreenToImage(e.X, e.Y);
+        _onCalibrationClick?.Invoke(new PointF((float)imageX, (float)imageY));
+    }
+
+    private void OnMouseWheel(object? sender, MouseEventArgs e)
+    {
+        if (!_calibrationMode) return;
+        double factor = e.Delta > 0 ? 1.1 : 1 / 1.1;
+        _calibrationViewport.ZoomAt(factor, e.X, e.Y);
+        Invalidate();
+    }
+
+    private void OnKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (_calibrationMode && e.KeyCode == Keys.Escape)
+        {
+            ExitCalibrationMode();
+            CalibrationCancelled?.Invoke();
+            e.Handled = true;
+        }
+    }
+
+    private void ShowContextMenu(Point location)
+    {
+        var menu = new ContextMenuStrip { BackColor = Color.FromArgb(34, 37, 45), ForeColor = Color.FromArgb(230, 232, 238) };
+        var lockItem = new ToolStripMenuItem(_locked ? "解锁并移动浮窗" : "锁定浮窗") { Checked = _locked };
+        lockItem.Click += (_, _) => SetLocked(!_locked);
+        menu.Items.Add(lockItem);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("放大", null, (_, _) => ZoomIn());
+        menu.Items.Add("缩小", null, (_, _) => ZoomOut());
+        menu.Items.Add("重置缩放", null, (_, _) => ResetZoom());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("关闭浮窗", null, (_, _) => Close());
+
+        menu.Closed += (_, _) =>
+        {
+            if (!IsHandleCreated) return;
+            try { BeginInvoke(new Action(() => menu.Dispose())); }
+            catch (InvalidOperationException) { }
+        };
+        menu.Show(this, location);
+    }
+
+    // ---------- 绘制 ----------
+
+    private void OnPaint(object? sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+        if (_mapImage == null)
+        {
+            g.Clear(BackColor);
+            if (_loadingImage)
+            {
+                DrawCenteredText(g, "正在加载地图...", _currentMap);
+            }
+            else
+            {
+                string message = _loadedPath == null
+                    ? $"未配置地图：{_currentMap}"
+                    : $"缺少地图图片：{Path.GetFileName(_loadedPath)}";
+                DrawCenteredText(g, message, "请将图片放入程序目录的 maps 文件夹");
+            }
+            return;
+        }
+
+        if (_calibrationMode)
+        {
+            MapRenderer.DrawMap(g, _mapImage, _calibrationViewport, ClientSize.Width, ClientSize.Height,
+                allowZoomSurface: false);
+            DrawCalibrationPoints(g, _calibrationViewport);
+            DrawHint(g, "校准模式：左键点击标记 · 右键拖动平移 · 滚轮缩放 · Esc 取消");
+            return;
+        }
+
+        if (TryGetPlayerImagePosition(out double imageX, out double imageY))
+        {
+            _normalViewport.CenterOn(imageX, imageY, ClientSize.Width, ClientSize.Height);
+            MapRenderer.DrawMap(g, _mapImage, _normalViewport, ClientSize.Width, ClientSize.Height);
+            PointF playerScreen = _normalViewport.ImageToScreen(imageX, imageY);
+            DrawPlayerArrow(g, playerScreen.X, playerScreen.Y, _normalViewport.Zoom);
+        }
+        else
+        {
+            var fit = new MapViewport();
+            fit.Fit(ClientSize.Width, ClientSize.Height, _mapImage.Width, _mapImage.Height);
+            MapRenderer.DrawMap(g, _mapImage, fit, ClientSize.Width, ClientSize.Height);
+            string hint = _config == null
+                ? "未配置地图"
+                : (_config.HasAffine ? "等待定位..." : "未校准：请在主界面完成校准");
+            DrawHint(g, $"{_currentMap} · {hint}");
+        }
+
+        if (!_locked)
+        {
+            DrawHint(g, "已解锁：拖动移动 · 右下角缩放 · 右键菜单锁定", top: false);
+        }
+    }
+
+    private bool TryGetPlayerImagePosition(out double imageX, out double imageY)
+    {
+        imageX = 0;
+        imageY = 0;
+        if (!_hasPosition || _config == null) return false;
+        AffineTransform affine = _config.Affine;
+        if (!affine.HasValue) return false;
+        if (!affine.TryGetInverse(out AffineTransform inverse)) return false;
+        (imageX, imageY) = inverse.ToGame(_playerX, _playerZ);
+        return true;
+    }
+
+    private void DrawPlayerArrow(Graphics g, float screenX, float screenY, double zoom)
+    {
+        float arrowLength = Math.Max(14f, 28f * (float)zoom);
+        float arrowWidth = Math.Max(5f, 10f * (float)zoom);
+
+        double yaw = _playerYaw;
+        float tipX = screenX + arrowLength * (float)Math.Sin(yaw);
+        float tipY = screenY - arrowLength * (float)Math.Cos(yaw);
+
+        double perpendicular = yaw + Math.PI / 2;
+        float wing1X = screenX + arrowWidth * (float)Math.Sin(perpendicular);
+        float wing1Y = screenY - arrowWidth * (float)Math.Cos(perpendicular);
+        float wing2X = screenX - arrowWidth * (float)Math.Sin(perpendicular);
+        float wing2Y = screenY + arrowWidth * (float)Math.Cos(perpendicular);
+
+        PointF[] triangle =
+        {
+            new(tipX, tipY),
+            new(wing1X, wing1Y),
+            new(wing2X, wing2Y),
+        };
+        g.FillPolygon(ArrowBrush, triangle);
+        g.DrawPolygon(ArrowPen, triangle);
+    }
+
+    private void DrawCalibrationPoints(Graphics g, MapViewport viewport)
+    {
+        if (_calibPoints.Count == 0) return;
+
+        using var brush = new SolidBrush(Color.FromArgb(255, 90, 200, 130));
+        using var outline = new Pen(Color.Black, 1.5f);
+        using var textBrush = new SolidBrush(Color.White);
+        using var textBack = new SolidBrush(Color.FromArgb(180, 0, 0, 0));
+
+        for (int i = 0; i < _calibPoints.Count; i++)
+        {
+            CalibrationPointRecord point = _calibPoints[i];
+            PointF screen = viewport.ImageToScreen(point.ImageX, point.ImageY);
+            if (screen.X < -20 || screen.Y < -20 || screen.X > ClientSize.Width + 20 || screen.Y > ClientSize.Height + 20)
+                continue;
+
+            g.FillEllipse(brush, screen.X - 5, screen.Y - 5, 10, 10);
+            g.DrawEllipse(outline, screen.X - 5, screen.Y - 5, 10, 10);
+
+            string label = (i + 1).ToString();
+            SizeF size = g.MeasureString(label, HintFont);
+            g.FillRectangle(textBack, screen.X + 7, screen.Y - 14, size.Width, size.Height);
+            g.DrawString(label, HintFont, textBrush, screen.X + 7, screen.Y - 14);
+        }
+    }
+
+    private void DrawHint(Graphics g, string text, bool top = true)
+    {
+        SizeF size = g.MeasureString(text, HintFont);
+        float x = 10;
+        float y = top ? 10 : ClientSize.Height - size.Height - 14;
+        float width = size.Width + 8;
+        float height = size.Height + 4;
+
+        using var background = new SolidBrush(Color.FromArgb(170, 0, 0, 0));
+        using var foreground = new SolidBrush(Color.FromArgb(255, 240, 242, 246));
+        g.FillRectangle(background, x - 4, y - 2, width, height);
+        g.DrawString(text, HintFont, foreground, x, y);
+    }
+
+    private void DrawCenteredText(Graphics g, string title, string subtitle)
+    {
+        using var titleBrush = new SolidBrush(Color.FromArgb(255, 230, 232, 238));
+        using var subtitleBrush = new SolidBrush(Color.FromArgb(255, 150, 158, 172));
+        var bounds = new RectangleF(0, ClientSize.Height / 2f - 40, ClientSize.Width, 80);
+        g.DrawString(title, HintFont, titleBrush, bounds, CenteredFormat);
+        bounds.Y += 26;
+        using var smallFont = new Font("Microsoft YaHei UI", 8.5f);
+        g.DrawString(subtitle, smallFont, subtitleBrush, bounds, CenteredFormat);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _store.ConfigChanged -= OnStoreConfigChanged;
+            _loadCts?.Cancel();
+            _loadCts?.Dispose();
+            DetachImage();
+        }
+        base.Dispose(disposing);
     }
 }

@@ -1,240 +1,401 @@
-#nullable disable
-using System;
-using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.IO;
-using System.Windows.Forms;
 using TarkovMapTool.Core;
 
-namespace TarkovMapTool
+namespace TarkovMapTool;
+
+/// <summary>
+/// 独立地图预览窗口：滚轮缩放、拖动平移、悬停显示游戏坐标、绘制校准点并支持校准选点。
+/// </summary>
+public sealed class MapPreviewForm : Form
 {
-    public class MapPreviewForm : Form
+    private static readonly Font InfoFont = new("Microsoft YaHei UI", 9f);
+    private static readonly StringFormat CenteredFormat = new()
     {
-        private readonly ConfigStore store;
-        private string currentMap;
-        private Image mapImage;
-        private MapConfig config;
-        private float zoom = 1.0f;
-        private float offsetX = 0, offsetY = 0;
-        private bool isPanning = false;
-        private Point panStartPoint;
-        private float panStartOffsetX, panStartOffsetY;
+        Alignment = StringAlignment.Center,
+        LineAlignment = StringAlignment.Center,
+    };
 
-        // 校准模式
-        private bool calibrationMode = false;
-        private Action<Point> onCalibrationClick;
+    private readonly ConfigStore _store;
+    private readonly MapImageCache _imageCache;
+    private readonly MapViewport _viewport = new();
+    private readonly List<CalibrationPointRecord> _calibPoints = new();
 
-        // 鼠标坐标标签
-        private Label lblCoord;
+    private string _currentMap;
+    private MapImage? _mapImage;
+    private MapConfig? _config;
+    private string? _loadedPath;
+    private CancellationTokenSource? _loadCts;
+    private int _loadGeneration;
+    private bool _loadingImage;
+    private bool _fitPending = true;
 
-        public MapPreviewForm(ConfigStore store, string mapName)
+    private bool _calibrationMode;
+    private Action<PointF>? _onCalibrationClick;
+
+    private bool _panning;
+    private bool _panMoved;
+    private Point _panStart;
+    private Point _panLast;
+
+    private bool _hasMouse;
+    private double _mouseImageX, _mouseImageY;
+
+    public event Action? CalibrationCancelled;
+
+    public MapPreviewForm(ConfigStore store, MapImageCache imageCache, string mapName)
+    {
+        _store = store;
+        _imageCache = imageCache;
+        _currentMap = mapName;
+        _config = store.FindMap(mapName);
+
+        Text = $"地图预览 - {mapName}";
+        Size = new Size(880, 640);
+        MinimumSize = new Size(400, 300);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(16, 18, 22);
+        KeyPreview = true;
+
+        SetStyle(ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.AllPaintingInWmPaint |
+                 ControlStyles.UserPaint |
+                 ControlStyles.ResizeRedraw, true);
+
+        Paint += OnPaint;
+        MouseDown += OnMouseDown;
+        MouseMove += OnMouseMove;
+        MouseUp += OnMouseUp;
+        MouseWheel += OnMouseWheel;
+        MouseLeave += (_, _) => { _hasMouse = false; Invalidate(); };
+        KeyDown += OnKeyDown;
+        Load += (_, _) => RefreshConfig();
+        FormClosed += OnFormClosed;
+
+        _store.ConfigChanged += OnStoreConfigChanged;
+    }
+
+    // ---------- 公共接口 ----------
+
+    public void SetMap(string mapName)
+    {
+        if (_currentMap == mapName) return;
+        _currentMap = mapName;
+        Text = $"地图预览 - {mapName}";
+        _fitPending = true;
+        _config = _store.FindMap(mapName);
+        _ = LoadImageAsync(_config == null ? null : ConfigStore.MapImagePath(_config));
+    }
+
+    public void SetCalibrationPoints(IReadOnlyList<CalibrationPointRecord>? points)
+    {
+        _calibPoints.Clear();
+        if (points != null)
         {
-            this.store = store;
-            currentMap = mapName;
-            this.Text = $"地图预览 - {mapName}";
-            this.Size = new Size(800, 600);
-            this.StartPosition = FormStartPosition.CenterScreen;
-            this.DoubleBuffered = true;
-            this.BackColor = Color.Black;
-            this.KeyPreview = true;
-
-            lblCoord = new Label
-            {
-                Text = "坐标: ---",
-                ForeColor = Color.White,
-                BackColor = Color.FromArgb(128, Color.Black),
-                AutoSize = true,
-                Location = new Point(10, 10)
-            };
-            this.Controls.Add(lblCoord);
-
-            this.Paint += MapPreviewForm_Paint;
-            this.MouseDown += MapPreviewForm_MouseDown;
-            this.MouseMove += MapPreviewForm_MouseMove;
-            this.MouseUp += MapPreviewForm_MouseUp;
-            this.MouseClick += MapPreviewForm_MouseClick;
-            this.MouseWheel += MapPreviewForm_MouseWheel;
-            this.Load += MapPreviewForm_Load;
-            this.FormClosed += MapPreviewForm_FormClosed;
-
-            LoadMap();
+            foreach (CalibrationPointRecord p in points) _calibPoints.Add(p);
         }
+        Invalidate();
+    }
 
-        private void MapPreviewForm_Load(object sender, EventArgs e) => FitImage();
+    public void EnterCalibrationMode(Action<PointF> callback)
+    {
+        _calibrationMode = true;
+        _onCalibrationClick = callback;
+        Cursor = Cursors.Cross;
+        Invalidate();
+    }
 
-        private void MapPreviewForm_FormClosed(object sender, FormClosedEventArgs e)
+    public void ExitCalibrationMode()
+    {
+        _calibrationMode = false;
+        _onCalibrationClick = null;
+        Cursor = Cursors.Default;
+        Invalidate();
+    }
+
+    // ---------- 配置与图片加载 ----------
+
+    private void OnStoreConfigChanged()
+    {
+        if (IsDisposed) return;
+        if (IsHandleCreated && InvokeRequired)
         {
-            mapImage?.Dispose();
+            try { BeginInvoke(new Action(() => { if (!IsDisposed) RefreshConfig(); })); }
+            catch (InvalidOperationException) { }
         }
-
-        public void SetMap(string mapName)
+        else if (IsHandleCreated)
         {
-            currentMap = mapName;
-            this.Text = $"地图预览 - {mapName}";
-            LoadMap();
-            FitImage();
+            RefreshConfig();
+        }
+    }
+
+    private void RefreshConfig()
+    {
+        if (IsDisposed) return;
+        _config = _store.FindMap(_currentMap);
+        string? newPath = _config == null ? null : ConfigStore.MapImagePath(_config);
+        if (!string.Equals(newPath, _loadedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            _ = LoadImageAsync(newPath);
+        }
+        else
+        {
             Invalidate();
         }
+    }
 
-        private void LoadMap()
+    private async Task LoadImageAsync(string? path)
+    {
+        int generation = ++_loadGeneration;
+        _loadCts?.Cancel();
+        _loadCts?.Dispose();
+        _loadCts = null;
+        DetachImage();
+        _loadedPath = path;
+        _loadingImage = !string.IsNullOrEmpty(path);
+        Invalidate();
+
+        if (string.IsNullOrEmpty(path)) return;
+
+        var cts = new CancellationTokenSource();
+        _loadCts = cts;
+        try
         {
-            mapImage?.Dispose();
-            mapImage = null;
-            config = store.FindMap(currentMap);
-            if (config == null) return;
+            MapImage? image = await _imageCache.GetAsync(path, cts.Token);
+            if (IsDisposed || generation != _loadGeneration || cts.IsCancellationRequested) return;
 
-            string imgPath = ConfigStore.MapImagePath(config);
-            if (File.Exists(imgPath))
-            {
-                try { mapImage = Image.FromFile(imgPath); }
-                catch { mapImage = null; }
-            }
-        }
-
-        private void FitImage()
-        {
-            if (mapImage == null) return;
-            float scaleX = (float)this.ClientSize.Width / mapImage.Width;
-            float scaleY = (float)this.ClientSize.Height / mapImage.Height;
-            zoom = Math.Min(scaleX, scaleY);
-            offsetX = (this.ClientSize.Width - mapImage.Width * zoom) / 2;
-            offsetY = (this.ClientSize.Height - mapImage.Height * zoom) / 2;
-        }
-
-        public void EnterCalibrationMode(Action<Point> callback)
-        {
-            calibrationMode = true;
-            onCalibrationClick = callback;
-            this.Cursor = Cursors.Cross;
-            lblCoord.Text = "校准模式：左键点击标记位置";
+            _mapImage = image;
+            _loadingImage = false;
+            if (image != null && _fitPending) FitImage();
             Invalidate();
         }
-
-        public void ExitCalibrationMode()
+        catch (OperationCanceledException)
         {
-            calibrationMode = false;
-            onCalibrationClick = null;
-            this.Cursor = Cursors.Default;
-            Invalidate();
         }
-
-        // 鼠标事件
-        private void MapPreviewForm_MouseDown(object sender, MouseEventArgs e)
+        catch
         {
-            if (calibrationMode) return;
-            if (e.Button == MouseButtons.Right)
+            if (generation == _loadGeneration)
             {
-                isPanning = true;
-                panStartPoint = e.Location;
-                panStartOffsetX = offsetX;
-                panStartOffsetY = offsetY;
-                this.Cursor = Cursors.Hand;
-            }
-        }
-
-        private void MapPreviewForm_MouseMove(object sender, MouseEventArgs e)
-        {
-            if (calibrationMode)
-            {
-                // 显示鼠标位置的游戏坐标
-                Point imgPt = WindowToImage(e.Location);
-                string coordText = $"像素({imgPt.X},{imgPt.Y})";
-                if (config != null && config.HasAffine)
-                {
-                    double gx = config.AffineA * imgPt.X + config.AffineB * imgPt.Y + config.AffineC;
-                    double gz = config.AffineD * imgPt.X + config.AffineE * imgPt.Y + config.AffineF;
-                    coordText += $"  游戏({gx:F2}, {gz:F2})";
-                }
-                else
-                {
-                    coordText += "  游戏(未校准)";
-                }
-                lblCoord.Text = coordText;
-                return;
-            }
-
-            if (isPanning)
-            {
-                offsetX = panStartOffsetX + e.X - panStartPoint.X;
-                offsetY = panStartOffsetY + e.Y - panStartPoint.Y;
+                _loadingImage = false;
                 Invalidate();
+            }
+        }
+    }
+
+    private void DetachImage()
+    {
+        _mapImage = null;
+        _loadingImage = false;
+    }
+
+    private void FitImage()
+    {
+        if (_mapImage == null) return;
+        _viewport.Fit(ClientSize.Width, ClientSize.Height, _mapImage.Width, _mapImage.Height, 8);
+        _fitPending = false;
+    }
+
+    private void OnFormClosed(object? sender, FormClosedEventArgs e)
+    {
+        _store.ConfigChanged -= OnStoreConfigChanged;
+        _loadCts?.Cancel();
+        _loadCts?.Dispose();
+        DetachImage();
+    }
+
+    // ---------- 输入 ----------
+
+    private void OnMouseDown(object? sender, MouseEventArgs e)
+    {
+        _panning = true;
+        _panMoved = false;
+        _panStart = e.Location;
+        _panLast = e.Location;
+        Cursor = Cursors.Hand;
+    }
+
+    private void OnMouseMove(object? sender, MouseEventArgs e)
+    {
+        (double imageX, double imageY) = _viewport.ScreenToImage(e.X, e.Y);
+        _mouseImageX = imageX;
+        _mouseImageY = imageY;
+        _hasMouse = true;
+
+        if (_panning)
+        {
+            if (Math.Abs(e.X - _panStart.X) > 2 || Math.Abs(e.Y - _panStart.Y) > 2)
+                _panMoved = true;
+
+            if (_panMoved)
+            {
+                _viewport.PanByScreen(e.X - _panLast.X, e.Y - _panLast.Y);
+                _panLast = e.Location;
+            }
+        }
+
+        // 鼠标移动时需要刷新坐标读数与视图
+        Invalidate();
+    }
+
+    private void OnMouseUp(object? sender, MouseEventArgs e)
+    {
+        _panning = false;
+        Cursor = _calibrationMode ? Cursors.Cross : Cursors.Default;
+
+        if (_calibrationMode && e.Button == MouseButtons.Left && !_panMoved && _mapImage != null)
+        {
+            var (imageX, imageY) = _viewport.ScreenToImage(e.X, e.Y);
+            _onCalibrationClick?.Invoke(new PointF((float)imageX, (float)imageY));
+        }
+    }
+
+    private void OnMouseWheel(object? sender, MouseEventArgs e)
+    {
+        if (_mapImage == null) return;
+        double factor = e.Delta > 0 ? 1.1 : 1 / 1.1;
+        _viewport.ZoomAt(factor, e.X, e.Y);
+        Invalidate();
+    }
+
+    private void OnKeyDown(object? sender, KeyEventArgs e)
+    {
+        switch (e.KeyCode)
+        {
+            case Keys.Escape when _calibrationMode:
+                ExitCalibrationMode();
+                CalibrationCancelled?.Invoke();
+                e.Handled = true;
+                break;
+            case Keys.F:
+            case Keys.Home:
+                FitImage();
+                Invalidate();
+                e.Handled = true;
+                break;
+            case Keys.Add:
+            case Keys.Oemplus:
+                _viewport.ZoomAt(1.2, ClientSize.Width / 2.0, ClientSize.Height / 2.0);
+                Invalidate();
+                e.Handled = true;
+                break;
+            case Keys.Subtract:
+            case Keys.OemMinus:
+                _viewport.ZoomAt(1 / 1.2, ClientSize.Width / 2.0, ClientSize.Height / 2.0);
+                Invalidate();
+                e.Handled = true;
+                break;
+            case Keys.Left: PanByKey(60, 0); e.Handled = true; break;
+            case Keys.Right: PanByKey(-60, 0); e.Handled = true; break;
+            case Keys.Up: PanByKey(0, 60); e.Handled = true; break;
+            case Keys.Down: PanByKey(0, -60); e.Handled = true; break;
+        }
+    }
+
+    private void PanByKey(float deltaX, float deltaY)
+    {
+        if (_mapImage == null) return;
+        _viewport.PanByScreen(deltaX, deltaY);
+        Invalidate();
+    }
+
+    // ---------- 绘制 ----------
+
+    private void OnPaint(object? sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+        if (_mapImage == null)
+        {
+            g.Clear(BackColor);
+            string message = _loadingImage
+                ? "正在加载地图..."
+                : _loadedPath == null
+                    ? $"未配置地图：{_currentMap}"
+                    : $"缺少地图图片：{Path.GetFileName(_loadedPath)}";
+            using var titleBrush = new SolidBrush(Color.FromArgb(255, 230, 232, 238));
+            using var subtitleBrush = new SolidBrush(Color.FromArgb(255, 150, 158, 172));
+            var bounds = new RectangleF(0, ClientSize.Height / 2f - 40, ClientSize.Width, 80);
+            g.DrawString(message, InfoFont, titleBrush, bounds, CenteredFormat);
+            bounds.Y += 26;
+            using var smallFont = new Font("Microsoft YaHei UI", 8.5f);
+            g.DrawString("请将图片放入程序目录的 maps 文件夹", smallFont, subtitleBrush, bounds, CenteredFormat);
+            return;
+        }
+
+        if (_fitPending && ClientSize.Width > 0 && ClientSize.Height > 0)
+            FitImage();
+
+        // 预览窗口经常用滚轮连续缩放，关闭全图副本缓存，避免每个刻度重建全图
+        MapRenderer.DrawMap(g, _mapImage, _viewport, ClientSize.Width, ClientSize.Height,
+            allowZoomSurface: false);
+        DrawCalibrationPoints(g);
+
+        // 左上角信息面板
+        string mouseLine;
+        if (_hasMouse)
+        {
+            mouseLine = $"缩放 {_viewport.Zoom * 100:F0}%   像素({_mouseImageX:F0}, {_mouseImageY:F0})";
+            if (_config != null && _config.HasAffine)
+            {
+                var (gx, gz) = _config.Affine.ToGame(_mouseImageX, _mouseImageY);
+                mouseLine += $"   游戏({gx:F2}, {gz:F2})";
             }
             else
             {
-                // 非拖动时显示坐标
-                Point imgPt = WindowToImage(e.Location);
-                string coordText = $"像素({imgPt.X},{imgPt.Y})";
-                if (config != null && config.HasAffine)
-                {
-                    double gx = config.AffineA * imgPt.X + config.AffineB * imgPt.Y + config.AffineC;
-                    double gz = config.AffineD * imgPt.X + config.AffineE * imgPt.Y + config.AffineF;
-                    coordText += $"  游戏({gx:F2}, {gz:F2})";
-                }
-                else
-                {
-                    coordText += "  游戏(未校准)";
-                }
-                lblCoord.Text = coordText;
+                mouseLine += "   游戏(未校准)";
             }
         }
-
-        private void MapPreviewForm_MouseUp(object sender, MouseEventArgs e)
+        else
         {
-            if (calibrationMode) return;
-            isPanning = false;
-            this.Cursor = Cursors.Default;
+            mouseLine = $"缩放 {_viewport.Zoom * 100:F0}%";
         }
 
-        private void MapPreviewForm_MouseClick(object sender, MouseEventArgs e)
+        string helpLine = _calibrationMode
+            ? "校准模式：左键点击标记位置 · 拖动平移 · 滚轮缩放 · Esc 取消"
+            : "左键/右键拖动平移 · 滚轮缩放 · F 适应窗口 · 方向键平移";
+
+        DrawInfoPanel(g, $"{_currentMap}   {mouseLine}", helpLine);
+    }
+
+    private void DrawCalibrationPoints(Graphics g)
+    {
+        if (_calibPoints.Count == 0) return;
+
+        using var brush = new SolidBrush(Color.FromArgb(255, 90, 200, 130));
+        using var outline = new Pen(Color.Black, 1.5f);
+        using var textBrush = new SolidBrush(Color.White);
+        using var textBack = new SolidBrush(Color.FromArgb(180, 0, 0, 0));
+
+        for (int i = 0; i < _calibPoints.Count; i++)
         {
-            if (!calibrationMode) return;
-            if (e.Button != MouseButtons.Left) return;
-            Point imgPt = WindowToImage(e.Location);
-            onCalibrationClick?.Invoke(imgPt);
+            CalibrationPointRecord point = _calibPoints[i];
+            PointF screen = _viewport.ImageToScreen(point.ImageX, point.ImageY);
+            if (screen.X < -20 || screen.Y < -20 || screen.X > ClientSize.Width + 20 || screen.Y > ClientSize.Height + 20)
+                continue;
+
+            g.FillEllipse(brush, screen.X - 5, screen.Y - 5, 10, 10);
+            g.DrawEllipse(outline, screen.X - 5, screen.Y - 5, 10, 10);
+
+            string label = (i + 1).ToString();
+            SizeF size = g.MeasureString(label, InfoFont);
+            g.FillRectangle(textBack, screen.X + 7, screen.Y - 14, size.Width, size.Height);
+            g.DrawString(label, InfoFont, textBrush, screen.X + 7, screen.Y - 14);
         }
+    }
 
-        private void MapPreviewForm_MouseWheel(object sender, MouseEventArgs e)
-        {
-            if (mapImage == null) return;
-            float factor = e.Delta > 0 ? 1.1f : 1 / 1.1f;
-            float oldZoom = zoom;
-            zoom = Math.Max(0.05f, Math.Min(5.0f, zoom * factor));
-            // 以鼠标为中心缩放
-            float imgX = (e.X - offsetX) / oldZoom;
-            float imgY = (e.Y - offsetY) / oldZoom;
-            offsetX = e.X - imgX * zoom;
-            offsetY = e.Y - imgY * zoom;
-            Invalidate();
-        }
+    private void DrawInfoPanel(Graphics g, string line1, string line2)
+    {
+        SizeF size1 = g.MeasureString(line1, InfoFont);
+        SizeF size2 = g.MeasureString(line2, InfoFont);
+        float width = Math.Max(size1.Width, size2.Width) + 16;
+        float height = size1.Height + size2.Height + 14;
 
-        private Point WindowToImage(Point windowPt)
-        {
-            float imgX = (windowPt.X - offsetX) / zoom;
-            float imgY = (windowPt.Y - offsetY) / zoom;
-            return new Point((int)Math.Round(imgX), (int)Math.Round(imgY));
-        }
-
-        private void MapPreviewForm_Paint(object sender, PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            if (mapImage == null)
-            {
-                g.Clear(Color.Black);
-                g.DrawString("地图图片未找到", SystemFonts.DefaultFont, Brushes.White, 10, 10);
-                return;
-            }
-
-            int drawW = (int)(mapImage.Width * zoom);
-            int drawH = (int)(mapImage.Height * zoom);
-            Rectangle destRect = new Rectangle((int)offsetX, (int)offsetY, drawW, drawH);
-            g.DrawImage(mapImage, destRect);
-
-            if (calibrationMode)
-            {
-                g.DrawString("校准模式：左键点击标记位置", SystemFonts.DefaultFont, Brushes.Yellow, 10, 30);
-            }
-        }
+        using var background = new SolidBrush(Color.FromArgb(180, 12, 14, 18));
+        using var foreground = new SolidBrush(Color.FromArgb(255, 236, 238, 244));
+        using var muted = new SolidBrush(Color.FromArgb(255, 170, 178, 192));
+        g.FillRectangle(background, 8, 8, width, height);
+        g.DrawString(line1, InfoFont, foreground, 16, 12);
+        g.DrawString(line2, InfoFont, muted, 16, 12 + size1.Height + 2);
     }
 }

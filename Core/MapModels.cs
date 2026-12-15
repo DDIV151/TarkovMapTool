@@ -43,6 +43,9 @@ public sealed class MapConfig
     public bool HasAffine =>
         Math.Abs(AffineA) > 1e-9 || Math.Abs(AffineB) > 1e-9 ||
         Math.Abs(AffineD) > 1e-9 || Math.Abs(AffineE) > 1e-9;
+
+    [JsonIgnore]
+    public AffineTransform Affine => AffineTransform.FromMapConfig(this);
 }
 
 /// <summary>应用的全部持久化配置。旧版本分散在 user.config 与 mapconfig.json 中。</summary>
