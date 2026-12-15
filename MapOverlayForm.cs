@@ -1,5 +1,6 @@
 using System.Drawing.Drawing2D;
 using TarkovMapTool.Core;
+using TarkovMapTool.UI;
 
 namespace TarkovMapTool;
 
@@ -16,7 +17,7 @@ public sealed class MapOverlayForm : Form
 
     private static readonly Brush ArrowBrush = new SolidBrush(Color.FromArgb(255, 236, 200, 40));
     private static readonly Pen ArrowPen = new Pen(Color.FromArgb(230, 0, 0, 0), 2f);
-    private static readonly Font HintFont = new Font("Microsoft YaHei UI", 9f);
+    private static readonly Font HintFont = Theme.HintFont;
     private static readonly StringFormat CenteredFormat = new StringFormat
     {
         Alignment = StringAlignment.Center,
@@ -72,7 +73,7 @@ public sealed class MapOverlayForm : Form
         TopMost = true;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        BackColor = Color.FromArgb(16, 18, 22);
+        BackColor = Theme.Window;
         MinimumSize = new Size(120, 120);
         KeyPreview = true;
 
@@ -378,7 +379,8 @@ public sealed class MapOverlayForm : Form
 
     private void ShowContextMenu(Point location)
     {
-        var menu = new ContextMenuStrip { BackColor = Color.FromArgb(34, 37, 45), ForeColor = Color.FromArgb(230, 232, 238) };
+        var menu = new ContextMenuStrip();
+        Theme.StyleContextMenu(menu);
         var lockItem = new ToolStripMenuItem(_locked ? "解锁并移动浮窗" : "锁定浮窗") { Checked = _locked };
         lockItem.Click += (_, _) => SetLocked(!_locked);
         menu.Items.Add(lockItem);
@@ -535,13 +537,12 @@ public sealed class MapOverlayForm : Form
 
     private void DrawCenteredText(Graphics g, string title, string subtitle)
     {
-        using var titleBrush = new SolidBrush(Color.FromArgb(255, 230, 232, 238));
-        using var subtitleBrush = new SolidBrush(Color.FromArgb(255, 150, 158, 172));
+        using var titleBrush = new SolidBrush(Theme.Text);
+        using var subtitleBrush = new SolidBrush(Theme.TextMuted);
         var bounds = new RectangleF(0, ClientSize.Height / 2f - 40, ClientSize.Width, 80);
         g.DrawString(title, HintFont, titleBrush, bounds, CenteredFormat);
         bounds.Y += 26;
-        using var smallFont = new Font("Microsoft YaHei UI", 8.5f);
-        g.DrawString(subtitle, smallFont, subtitleBrush, bounds, CenteredFormat);
+        g.DrawString(subtitle, Theme.SmallFont, subtitleBrush, bounds, CenteredFormat);
     }
 
     protected override void Dispose(bool disposing)

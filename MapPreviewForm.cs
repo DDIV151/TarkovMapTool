@@ -1,5 +1,6 @@
 using System.Drawing.Drawing2D;
 using TarkovMapTool.Core;
+using TarkovMapTool.UI;
 
 namespace TarkovMapTool;
 
@@ -8,7 +9,7 @@ namespace TarkovMapTool;
 /// </summary>
 public sealed class MapPreviewForm : Form
 {
-    private static readonly Font InfoFont = new("Microsoft YaHei UI", 9f);
+    private static readonly Font InfoFont = Theme.BaseFont;
     private static readonly StringFormat CenteredFormat = new()
     {
         Alignment = StringAlignment.Center,
@@ -42,6 +43,12 @@ public sealed class MapPreviewForm : Form
 
     public event Action? CalibrationCancelled;
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Theme.EnableDarkTitleBar(this);
+    }
+
     public MapPreviewForm(ConfigStore store, MapImageCache imageCache, string mapName)
     {
         _store = store;
@@ -53,7 +60,7 @@ public sealed class MapPreviewForm : Form
         Size = new Size(880, 640);
         MinimumSize = new Size(400, 300);
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.FromArgb(16, 18, 22);
+        BackColor = Theme.Window;
         KeyPreview = true;
 
         SetStyle(ControlStyles.OptimizedDoubleBuffer |
@@ -313,13 +320,12 @@ public sealed class MapPreviewForm : Form
                 : _loadedPath == null
                     ? $"未配置地图：{_currentMap}"
                     : $"缺少地图图片：{Path.GetFileName(_loadedPath)}";
-            using var titleBrush = new SolidBrush(Color.FromArgb(255, 230, 232, 238));
-            using var subtitleBrush = new SolidBrush(Color.FromArgb(255, 150, 158, 172));
+            using var titleBrush = new SolidBrush(Theme.Text);
+            using var subtitleBrush = new SolidBrush(Theme.TextMuted);
             var bounds = new RectangleF(0, ClientSize.Height / 2f - 40, ClientSize.Width, 80);
             g.DrawString(message, InfoFont, titleBrush, bounds, CenteredFormat);
             bounds.Y += 26;
-            using var smallFont = new Font("Microsoft YaHei UI", 8.5f);
-            g.DrawString("请将图片放入程序目录的 maps 文件夹", smallFont, subtitleBrush, bounds, CenteredFormat);
+            g.DrawString("请将图片放入程序目录的 maps 文件夹", Theme.SmallFont, subtitleBrush, bounds, CenteredFormat);
             return;
         }
 
@@ -391,9 +397,9 @@ public sealed class MapPreviewForm : Form
         float width = Math.Max(size1.Width, size2.Width) + 16;
         float height = size1.Height + size2.Height + 14;
 
-        using var background = new SolidBrush(Color.FromArgb(180, 12, 14, 18));
-        using var foreground = new SolidBrush(Color.FromArgb(255, 236, 238, 244));
-        using var muted = new SolidBrush(Color.FromArgb(255, 170, 178, 192));
+        using var background = new SolidBrush(Color.FromArgb(185, Theme.InputBackground));
+        using var foreground = new SolidBrush(Theme.Text);
+        using var muted = new SolidBrush(Theme.TextMuted);
         g.FillRectangle(background, 8, 8, width, height);
         g.DrawString(line1, InfoFont, foreground, 16, 12);
         g.DrawString(line2, InfoFont, muted, 16, 12 + size1.Height + 2);

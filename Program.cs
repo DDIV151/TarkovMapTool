@@ -1,4 +1,5 @@
 using TarkovMapTool.Core;
+using TarkovMapTool.UI;
 
 namespace TarkovMapTool;
 
@@ -9,6 +10,6 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
         var store = new ConfigStore();
-        Application.Run(new Form1(store));
+        Application.Run(new MainForm(store));
     }
 }
