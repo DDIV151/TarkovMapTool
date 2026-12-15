@@ -1,16 +1,19 @@
-﻿using System;
+#nullable disable
+using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Windows.Forms;
+using TarkovMapTool.Core;
 
 namespace TarkovMapTool
 {
     public class MapPreviewForm : Form
     {
+        private readonly ConfigStore store;
         private string currentMap;
         private Image mapImage;
-        private MapConfigItem config;
+        private MapConfig config;
         private float zoom = 1.0f;
         private float offsetX = 0, offsetY = 0;
         private bool isPanning = false;
@@ -24,8 +27,9 @@ namespace TarkovMapTool
         // 鼠标坐标标签
         private Label lblCoord;
 
-        public MapPreviewForm(string mapName)
+        public MapPreviewForm(ConfigStore store, string mapName)
         {
+            this.store = store;
             currentMap = mapName;
             this.Text = $"地图预览 - {mapName}";
             this.Size = new Size(800, 600);
@@ -76,10 +80,10 @@ namespace TarkovMapTool
         {
             mapImage?.Dispose();
             mapImage = null;
-            config = MapConfigManager.GetConfig(currentMap);
+            config = store.FindMap(currentMap);
             if (config == null) return;
 
-            string imgPath = Path.Combine(Application.StartupPath, "maps", config.FileName);
+            string imgPath = ConfigStore.MapImagePath(config);
             if (File.Exists(imgPath))
             {
                 try { mapImage = Image.FromFile(imgPath); }

@@ -1,4 +1,5 @@
-﻿using System;
+#nullable disable
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -6,7 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
-using TarkovMapTool.Properties;
+using TarkovMapTool.Core;
 
 namespace TarkovMapTool
 {
@@ -21,6 +22,8 @@ namespace TarkovMapTool
         private const int MOD_ALT = 0x0001, MOD_CONTROL = 0x0002, MOD_SHIFT = 0x0004;
         private const int HOTKEY_ID_SCREENSHOT = 1, HOTKEY_ID_ZOOM_IN = 2, HOTKEY_ID_ZOOM_OUT = 3;
 
+        private readonly ConfigStore store;
+        private AppConfig Cfg => store.Config;
         private string selectedMap = "海关";
         private MapOverlayForm overlayForm = null;
         private MapPreviewForm previewForm = null;
@@ -33,8 +36,9 @@ namespace TarkovMapTool
         private bool waitingForCalibClick = false;
         private Label persistentHintLabel = null;
 
-        public Form1()
+        public Form1(ConfigStore store)
         {
+            this.store = store;
             InitializeComponent();
             BindEvents();
             LoadSettings();
@@ -62,19 +66,19 @@ namespace TarkovMapTool
 
         private void LoadSettings()
         {
-            textBoxScreenshotDir.Text = Settings.Default.ScreenshotPath ?? "";
-            textBoxHotkey.Text = string.IsNullOrEmpty(Settings.Default.ScreenshotHotkey) ? "（未设置）" : Settings.Default.ScreenshotHotkey;
-            textBoxZoomInHotkey.Text = string.IsNullOrEmpty(Settings.Default.ZoomInHotkey) ? "（未设置）" : Settings.Default.ZoomInHotkey;
-            textBoxZoomOutHotkey.Text = string.IsNullOrEmpty(Settings.Default.ZoomOutHotkey) ? "（未设置）" : Settings.Default.ZoomOutHotkey;
+            textBoxScreenshotDir.Text = Cfg.ScreenshotPath ?? "";
+            textBoxHotkey.Text = string.IsNullOrEmpty(Cfg.ScreenshotHotkey) ? "（未设置）" : Cfg.ScreenshotHotkey;
+            textBoxZoomInHotkey.Text = string.IsNullOrEmpty(Cfg.ZoomInHotkey) ? "（未设置）" : Cfg.ZoomInHotkey;
+            textBoxZoomOutHotkey.Text = string.IsNullOrEmpty(Cfg.ZoomOutHotkey) ? "（未设置）" : Cfg.ZoomOutHotkey;
         }
 
         // ---------- 全局热键 ----------
         private void RegisterHotKeysForOverlay()
         {
             UnregisterHotKeysForOverlay();
-            TryRegisterHotkey(Settings.Default.ScreenshotHotkey, HOTKEY_ID_SCREENSHOT);
-            TryRegisterHotkey(Settings.Default.ZoomInHotkey, HOTKEY_ID_ZOOM_IN);
-            TryRegisterHotkey(Settings.Default.ZoomOutHotkey, HOTKEY_ID_ZOOM_OUT);
+            TryRegisterHotkey(Cfg.ScreenshotHotkey, HOTKEY_ID_SCREENSHOT);
+            TryRegisterHotkey(Cfg.ZoomInHotkey, HOTKEY_ID_ZOOM_IN);
+            TryRegisterHotkey(Cfg.ZoomOutHotkey, HOTKEY_ID_ZOOM_OUT);
         }
         private void UnregisterHotKeysForOverlay()
         {
@@ -129,7 +133,7 @@ namespace TarkovMapTool
         // ---------- 截图监控 ----------
         private void InitializeScreenshotWatcher()
         {
-            string path = Settings.Default.ScreenshotPath;
+            string path = Cfg.ScreenshotPath;
             if (!string.IsNullOrEmpty(path)) { screenshotDir = path; StartWatcher(path); }
         }
         private void StartWatcher(string path)
@@ -174,7 +178,7 @@ namespace TarkovMapTool
         }
 
         // ---------- 校准功能（支持多点仿射拟合） ----------
-        private MapConfigItem GetCurrentConfig() => MapConfigManager.GetConfig(selectedMap);
+        private MapConfig GetCurrentConfig() => store.FindMap(selectedMap);
 
         private void UpdateCalibButtonStates()
         {
@@ -329,13 +333,13 @@ namespace TarkovMapTool
 
             if (affine == null) return;
 
-            var config = MapConfigManager.GetConfig(selectedMap);
+            var config = store.FindMap(selectedMap);
             if (config == null) return;
 
-            MapConfigManager.UpdateAffine(selectedMap,
+            store.UpdateCalibration(selectedMap,
                 affine[0], affine[1], affine[2],
                 affine[3], affine[4], affine[5],
-                0, 0);
+                0);
 
             calibPoints.Clear();
             UpdateCalibButtonStates();
@@ -393,7 +397,7 @@ namespace TarkovMapTool
                 previewForm.BringToFront();
                 return;
             }
-            previewForm = new MapPreviewForm(selectedMap);
+            previewForm = new MapPreviewForm(store, selectedMap);
             previewForm.FormClosed += (s, ev) =>
             {
                 previewForm = null;
@@ -419,7 +423,7 @@ namespace TarkovMapTool
 
             if (durationMs > 0)
             {
-                Timer timer = new Timer { Interval = durationMs };
+                System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = durationMs };
                 timer.Tick += (s, ev) => { lbl.Dispose(); timer.Stop(); };
                 timer.Start();
             }
@@ -442,11 +446,11 @@ namespace TarkovMapTool
         private void SaveOverlayPosition()
         {
             if (overlayForm == null || overlayForm.IsDisposed) return;
-            Settings.Default.MapWindowX = overlayForm.Location.X;
-            Settings.Default.MapWindowY = overlayForm.Location.Y;
-            Settings.Default.MapWindowWidth = overlayForm.Size.Width;
-            Settings.Default.MapWindowHeight = overlayForm.Size.Height;
-            Settings.Default.Save();
+            Cfg.MapWindowX = overlayForm.Location.X;
+            Cfg.MapWindowY = overlayForm.Location.Y;
+            Cfg.MapWindowWidth = overlayForm.Size.Width;
+            Cfg.MapWindowHeight = overlayForm.Size.Height;
+            store.Save();
         }
 
         // ---------- 启动/关闭浮窗 ----------
@@ -462,16 +466,16 @@ namespace TarkovMapTool
                 return;
             }
 
-            int x = Settings.Default.MapWindowX;
-            int y = Settings.Default.MapWindowY;
-            int w = Settings.Default.MapWindowWidth;
-            int h = Settings.Default.MapWindowHeight;
+            int x = Cfg.MapWindowX;
+            int y = Cfg.MapWindowY;
+            int w = Cfg.MapWindowWidth;
+            int h = Cfg.MapWindowHeight;
             if (w < 50) w = 400;
             if (h < 50) h = 400;
             if (x < 0 || x > Screen.PrimaryScreen.Bounds.Width - 100) x = 100;
             if (y < 0 || y > Screen.PrimaryScreen.Bounds.Height - 100) y = 100;
 
-            overlayForm = new MapOverlayForm(selectedMap);
+            overlayForm = new MapOverlayForm(store, selectedMap);
             overlayForm.FormClosed += OverlayForm_FormClosed;
             overlayForm.Location = new Point(x, y);
             overlayForm.Size = new Size(w, h);
@@ -542,9 +546,9 @@ namespace TarkovMapTool
             if (e.Alt) combo += "Alt+";
             combo += e.KeyCode.ToString();
 
-            if (combo == Settings.Default.ScreenshotHotkey) { ProcessLatestScreenshot(); e.Handled = true; return; }
-            if (combo == Settings.Default.ZoomInHotkey) { overlayForm?.ZoomIn(); e.Handled = true; return; }
-            if (combo == Settings.Default.ZoomOutHotkey) { overlayForm?.ZoomOut(); e.Handled = true; return; }
+            if (combo == Cfg.ScreenshotHotkey) { ProcessLatestScreenshot(); e.Handled = true; return; }
+            if (combo == Cfg.ZoomInHotkey) { overlayForm?.ZoomIn(); e.Handled = true; return; }
+            if (combo == Cfg.ZoomOutHotkey) { overlayForm?.ZoomOut(); e.Handled = true; return; }
         }
 
         // ---------- 快捷键设置等 ----------
@@ -556,8 +560,8 @@ namespace TarkovMapTool
                 {
                     string newPath = dialog.SelectedPath;
                     textBoxScreenshotDir.Text = newPath;
-                    Settings.Default.ScreenshotPath = newPath;
-                    Settings.Default.Save();
+                    Cfg.ScreenshotPath = newPath;
+                    store.Save();
                     screenshotDir = newPath;
                     StartWatcher(newPath);
                 }
@@ -566,15 +570,15 @@ namespace TarkovMapTool
         private void ButtonSetHotkey_Click(object sender, EventArgs e)
         {
             HotkeyCaptureForm capture = new HotkeyCaptureForm();
-            if (!string.IsNullOrEmpty(Settings.Default.ScreenshotHotkey)) capture.FromHotkeyString(Settings.Default.ScreenshotHotkey);
+            if (!string.IsNullOrEmpty(Cfg.ScreenshotHotkey)) capture.FromHotkeyString(Cfg.ScreenshotHotkey);
             if (capture.ShowDialog(this) == DialogResult.OK)
             {
                 string hotkey = capture.ToHotkeyString();
                 if (!string.IsNullOrEmpty(hotkey))
                 {
                     textBoxHotkey.Text = hotkey;
-                    Settings.Default.ScreenshotHotkey = hotkey;
-                    Settings.Default.Save();
+                    Cfg.ScreenshotHotkey = hotkey;
+                    store.Save();
                     if (overlayForm != null && !overlayForm.IsDisposed) { UnregisterHotKeysForOverlay(); RegisterHotKeysForOverlay(); }
                 }
             }
@@ -582,15 +586,15 @@ namespace TarkovMapTool
         private void ButtonSetZoomInHotkey_Click(object sender, EventArgs e)
         {
             HotkeyCaptureForm capture = new HotkeyCaptureForm();
-            if (!string.IsNullOrEmpty(Settings.Default.ZoomInHotkey)) capture.FromHotkeyString(Settings.Default.ZoomInHotkey);
+            if (!string.IsNullOrEmpty(Cfg.ZoomInHotkey)) capture.FromHotkeyString(Cfg.ZoomInHotkey);
             if (capture.ShowDialog(this) == DialogResult.OK)
             {
                 string hotkey = capture.ToHotkeyString();
                 if (!string.IsNullOrEmpty(hotkey))
                 {
                     textBoxZoomInHotkey.Text = hotkey;
-                    Settings.Default.ZoomInHotkey = hotkey;
-                    Settings.Default.Save();
+                    Cfg.ZoomInHotkey = hotkey;
+                    store.Save();
                     if (overlayForm != null && !overlayForm.IsDisposed) { UnregisterHotKeysForOverlay(); RegisterHotKeysForOverlay(); }
                 }
             }
@@ -598,15 +602,15 @@ namespace TarkovMapTool
         private void ButtonSetZoomOutHotkey_Click(object sender, EventArgs e)
         {
             HotkeyCaptureForm capture = new HotkeyCaptureForm();
-            if (!string.IsNullOrEmpty(Settings.Default.ZoomOutHotkey)) capture.FromHotkeyString(Settings.Default.ZoomOutHotkey);
+            if (!string.IsNullOrEmpty(Cfg.ZoomOutHotkey)) capture.FromHotkeyString(Cfg.ZoomOutHotkey);
             if (capture.ShowDialog(this) == DialogResult.OK)
             {
                 string hotkey = capture.ToHotkeyString();
                 if (!string.IsNullOrEmpty(hotkey))
                 {
                     textBoxZoomOutHotkey.Text = hotkey;
-                    Settings.Default.ZoomOutHotkey = hotkey;
-                    Settings.Default.Save();
+                    Cfg.ZoomOutHotkey = hotkey;
+                    store.Save();
                     if (overlayForm != null && !overlayForm.IsDisposed) { UnregisterHotKeysForOverlay(); RegisterHotKeysForOverlay(); }
                 }
             }

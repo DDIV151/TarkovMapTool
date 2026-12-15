@@ -1,4 +1,5 @@
-﻿namespace TarkovMapTool
+#nullable disable
+namespace TarkovMapTool
 {
     partial class Form1
     {

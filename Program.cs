@@ -1,23 +1,14 @@
-﻿using System;
-using System.Windows.Forms;
+using TarkovMapTool.Core;
 
-namespace TarkovMapTool
+namespace TarkovMapTool;
+
+internal static class Program
 {
-    static class Program
+    [STAThread]
+    private static void Main()
     {
-        [STAThread]
-        static void Main()
-        {
-            // 高 DPI 支持
-            if (Environment.OSVersion.Version.Major >= 6)
-                SetProcessDPIAware();
-
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new Form1());
-        }
-
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern bool SetProcessDPIAware();
+        ApplicationConfiguration.Initialize();
+        var store = new ConfigStore();
+        Application.Run(new Form1(store));
     }
 }

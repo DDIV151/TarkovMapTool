@@ -1,16 +1,19 @@
-﻿using System;
+#nullable disable
+using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Windows.Forms;
+using TarkovMapTool.Core;
 
 namespace TarkovMapTool
 {
     public class MapOverlayForm : Form
     {
+        private readonly ConfigStore store;
         private string currentMap;
         private Image mapImage = null;
-        private MapConfigItem config;
+        private MapConfig config;
 
         private bool hasPosition = false;
         private float playerX, playerZ, playerYaw;
@@ -35,8 +38,9 @@ namespace TarkovMapTool
         public int MapImageWidth => mapImage?.Width ?? 0;
         public int MapImageHeight => mapImage?.Height ?? 0;
 
-        public MapOverlayForm(string map)
+        public MapOverlayForm(ConfigStore store, string map)
         {
+            this.store = store;
             currentMap = map;
             this.FormBorderStyle = FormBorderStyle.None;
             this.TopMost = true;
@@ -54,11 +58,14 @@ namespace TarkovMapTool
             this.MouseClick += MapOverlayForm_MouseClick;
             this.MouseWheel += MapOverlayForm_MouseWheel;
 
-            MapConfigManager.ConfigChanged += () =>
-            {
-                if (this.InvokeRequired) this.Invoke(new Action(ReloadConfig));
-                else ReloadConfig();
-            };
+            store.ConfigChanged += OnStoreConfigChanged;
+        }
+
+        private void OnStoreConfigChanged()
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired) BeginInvoke(new Action(() => { if (!IsDisposed) ReloadConfig(); }));
+            else ReloadConfig();
         }
 
         private void ReloadConfig() => LoadMap(currentMap);
@@ -115,10 +122,10 @@ namespace TarkovMapTool
         private void LoadMap(string mapName)
         {
             if (mapImage != null) { mapImage.Dispose(); mapImage = null; }
-            config = MapConfigManager.GetConfig(mapName);
+            config = store.FindMap(mapName);
             if (config == null) return;
 
-            string imgPath = Path.Combine(Application.StartupPath, "maps", config.FileName);
+            string imgPath = ConfigStore.MapImagePath(config);
             if (File.Exists(imgPath))
             {
                 try { mapImage = Image.FromFile(imgPath); }
@@ -326,7 +333,11 @@ namespace TarkovMapTool
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) mapImage?.Dispose();
+            if (disposing)
+            {
+                store.ConfigChanged -= OnStoreConfigChanged;
+                mapImage?.Dispose();
+            }
             base.Dispose(disposing);
         }
     }
